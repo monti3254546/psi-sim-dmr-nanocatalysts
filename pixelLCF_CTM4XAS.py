@@ -11,7 +11,7 @@ import copy
 #Moritz Path
 #referencePath = "/Users/moritz/Library/Mobile Documents/com~apple~CloudDocs/Studium/Semester 5/Schlussprojekt/psi-sim-dmr-nanocatalysts/activeRefs/"
 #Samuel path
-referencePath = "C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\activeRefs\\Reference_EELS_spectra.csv"
+referencePath = "C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\activeRefs\\ni_ctm4xas_spectra"
 
 #Import of csv file spectra
 reffiles = sorted(os.listdir(referencePath))
@@ -31,7 +31,7 @@ for i in reffiles:
             skiprows=0
         )
 #12.8 ev shift for ni spectra, Ru spectra need to be checked again
-        ref_energies.append(ref[:, 0] + 12.8)  #energy grid. shift systematic error of 12.5 eV
+        ref_energies.append(ref[:, 0] + 14)  #energy grid. shift systematic error of 14 eV
         refAppend = ref[:, 1]   #spectra
         refAppend -= np.min(refAppend)
         #refAppend /= np.max(refAppend)
@@ -81,28 +81,30 @@ for i in range(len(refs)):
 #Data path for Samuel
 datapath= "E:\\20260918_Ni_Ru_AbsorptionSpectrum v5-real\\"
 #Path for new LCF data
-LCF_datapath="C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\LCF_results_new"
-datafolders = [
-    name for name in os.listdir(datapath)
-    if os.path.isdir(os.path.join(datapath, name))
-]
+LCF_datapath="C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\LCF_results_L3_only"
+# datafolders = [
+#     name for name in os.listdir(datapath)
+#     if os.path.isdir(os.path.join(datapath, name))
+# ]
 # Specify your single target folder name here (must exist inside `datapath`)
 # target_folder = "E:\\20260918_Ni_Ru_AbsorptionSpectrum v5-real\\20260918_1779_AbsortionSpectrum"  
 
 # datafolders = [target_folder]
-for i in range(len(datafolders)):
-    sample_id = datafolders[i][9:13]
-    try:
-        path = os.path.join(datapath, datafolders[i])
-        tiffpath = os.path.join(path + "/background-corrected")
-        datafiles = sorted(os.listdir(tiffpath))
-    except FileNotFoundError:
-        print("no background correction yet, continuing")
-        continue
-    if len(datafiles) < 5:
-        print("scan aborted, continuing")
-        continue
 
+for i in range(1):
+    # sample_id = datafolders[i][9:13]
+    # try:
+    #     path = os.path.join(datapath, datafolders[i])
+    #     tiffpath = os.path.join(path + "/energy-corrected")
+    #     datafiles = sorted(os.listdir(tiffpath))
+    # except FileNotFoundError:
+    #     print("no background correction yet, continuing")
+    #     continue
+    # if len(datafiles) < 5:
+    #     print("scan aborted, continuing")
+    #     continue
+    tiffpath="E:\\20260918_Ni_Ru_AbsorptionSpectrum v5-real\\20260918_1753_AbsortionSpectrum\\energy-corrected"
+    datafiles=sorted(os.listdir(tiffpath))
     data = []
     energies = []
 
@@ -126,7 +128,7 @@ for i in range(len(datafolders)):
     mask = ((globRefEnergy >= np.min(energies) - 0.0001) & (globRefEnergy <= np.max(energies) + 0.0001))  #discard any ref spectra regions that are not in our data
     refs_temp = np.column_stack(refs)[mask, :]
     
-    energy_peaks_range=[(463.5, 471.5), (485.5, 492.5), (864, 872), (882, 887)]
+    energy_peaks_range=[(864, 875)]#only Ni L3 edge; Ru energy-ranges: (463.5, 471.5), (485.5, 492.5),
     # 1. Compute mask ONCE outside the spatial loops (start with False)
     mask = np.zeros_like(energies, dtype=bool)
     for low, high in energy_peaks_range:
@@ -173,23 +175,24 @@ for i in range(len(datafolders)):
     #If this idea does not work, just set values below a certain threshold to 0.
     #coeffs[0,:,:][coeffs[0,:,:]<np.max(coeffs[0,:,:])*0.025]=0 #try 0.05 or 0.1 
     #ni1
-    coeffs[k_0,:,:][coeffs[k_0,:,:]<np.max(coeffs[k_0,:,:])*0.025]=0
+    coeffs[k_0,:,:][coeffs[k_0,:,:]<np.max(coeffs[k_0,:,:])*0.1]=0
     #ni2
-    coeffs[k_1,:,:][coeffs[k_1,:,:]<np.max(coeffs[k_1,:,:])*0.025]=0
+    coeffs[k_1,:,:][coeffs[k_1,:,:]<np.max(coeffs[k_1,:,:])*0.1]=0
     #ni3
-    coeffs[k_2,:,:][coeffs[k_2,:,:]<np.max(coeffs[k_2,:,:])*0.025]=0
+    coeffs[k_2,:,:][coeffs[k_2,:,:]<np.max(coeffs[k_2,:,:])*0.1]=0
 
     #coeffs[0,:,:][(coeffs[0,:,:] < p10) | (coeffs[0,:,:] > p90)] = 0
-    sum_coeff=coeffs[k_1,:,:]+coeffs[k_2,:,:]
+    sum_coeff=coeffs[k_1,:,:]+coeffs[k_2,:,:]+coeffs[k_0,:,:]
     #would it be required to include coefficient 0 
     #plotting ratios by dividing through the sum of coefficients from both maps
     #masking based on total signal
     # Check how many pixels have non-zero values in BOTH coefficients simultaneously
-    overlap_pixels = np.zeros([coeffs.shape[1],coeffs.shape[2]])
-    overlap_pixels[:,:][((coeffs[k_1, :, :] > 0) & (coeffs[k_2, :, :] > 0))] = 1
-    #ratio_k_0 = np.divide(coeffs[k_0,:,:], sum_coeff, out=np.zeros_like(sum_coeff), where=sum_coeff != 0)
-    ratio_k_1 = np.divide(coeffs[k_1,:,:], sum_coeff, out=np.zeros_like(sum_coeff), where=sum_coeff != 0)
-    ratio_k_2 = np.divide(coeffs[k_2,:,:], sum_coeff, out=np.zeros_like(sum_coeff), where=sum_coeff != 0)
+    # overlap_pixels = np.zeros([coeffs.shape[1],coeffs.shape[2]])
+    # overlap_pixels[:,:][((coeffs[k_1, :, :] > 0) & (coeffs[k_2, :, :] > 0))] = 1
+    #Coefficient value must be larger than 25% of the maximum value of the respective coefficient map to be considered for ratio calculation
+    ratio_k_0 = np.where(coeffs[k_0,:,:]>0.25*np.max(coeffs[k_0,:,:]), np.divide(coeffs[k_0,:,:], sum_coeff, out=np.zeros_like(sum_coeff), where=sum_coeff != 0), 0)
+    ratio_k_1 = np.where(coeffs[k_1,:,:]>0.25*np.max(coeffs[k_1,:,:]), np.divide(coeffs[k_1,:,:], sum_coeff, out=np.zeros_like(sum_coeff), where=sum_coeff != 0), 0)
+    ratio_k_2 = np.where(coeffs[k_2,:,:]>0.25*np.max(coeffs[k_2,:,:]), np.divide(coeffs[k_2,:,:], sum_coeff, out=np.zeros_like(sum_coeff), where=sum_coeff != 0), 0)
 
     #plotting ratios by using logartihmic scale
     #ni_ratio = np.log10(coeffs[1, :, :] / coeffs[2, :, :])  # ni 3 over ni2
@@ -218,11 +221,11 @@ for i in range(len(datafolders)):
     im3=ax[0,2].imshow(coeffs[k_2,:,:])
     ax[0,2].title.set_text(f"Ni[{k_2+1}+]")
     im4=ax[1,0].imshow(ratio_k_1)
-    ax[1,0].title.set_text(f"Ni[{k_1+1}+] / coefficients 2,3")
+    ax[1,0].title.set_text(f"Ni[{k_1+1}+] / coefficients")
     im5=ax[1,1].imshow(ratio_k_2)
-    ax[1,1].title.set_text(f"Ni[{k_2+1}+] / coefficients 2,3")
-    im6=ax[1,2].imshow(overlap_pixels)
-    ax[1,2].title.set_text(f"Overlapping pixels of {k_1+1} and {k_2+1}")
+    ax[1,1].title.set_text(f"Ni[{k_2+1}+] / coefficients")
+    im6=ax[1,2].imshow(ratio_k_0)
+    ax[1,2].title.set_text(f"Ni[{k_0+1}+] / coefficients")
     fig.suptitle(f"{sample_id}")
     #im3 needs to be replaced afterwards
     fig.colorbar(im1,ax=ax[0,0],fraction=0.046,pad=0.04)
@@ -237,7 +240,7 @@ for i in range(len(datafolders)):
     # ax.title.set_text(f"{sample_id} (Ni2+)")
     # fig.colorbar(ax.imshow(coeffs[0,:,:]),ax=ax,fraction=0.046,pad=0.04)
     plt.tight_layout()
-    plt.savefig(LCF_datapath + f"\\corrected_maps_n2_n3\\{sample_id}.png",dpi=300)
+    plt.savefig(LCF_datapath + f"\\25\\{sample_id}.png",dpi=300)
     #plt.imsave(LCF_datapath + f"\\mask_setup\\{sample_id}_map_ni2.png", coeffs[0, :, :])
     # plt.imsave(LCF_datapath + f"\\initial_setup\\{sample_id}_map_ni3.png", coeffs[1, :, :])
     # plt.imsave(LCF_datapath + f"\\initial_setup\\{sample_id}_map_ni2-3.png", ni_ratio)
