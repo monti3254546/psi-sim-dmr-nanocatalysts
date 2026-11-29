@@ -15,6 +15,8 @@ import pandas as pd
 
 
 
+sys_shift = 14  # 14 eV systematic energy shift
+
 referencePath = "activeRefs/"
 # raw string to prevent unicodeescape syntax error
 datapath = r"C:\Users\Tim Elsener ETHZ\OneDrive\Dokumente\04_Studium\2_Vorlesungen\Projekte & Praktika\PSI-Projekt (Sem5)\Datenexport OneDrive Moritz 11.11.2026"
@@ -74,13 +76,16 @@ for i in range(2, num_cols - 1, 2):
 #DONE: understand what this does & in what formats it is saved
 
 # separation energies: divide the data spectra in two halves for separate integration later
-sepE_ni = 864 + 14  # we have a systematic energy shift of about 14 eV.
-sepE_ru = 479 + 14  # dito
+sepE_ni = 864  # we have a systematic energy shift of about 14 eV.
+sepE_ru = 479  # dito
 
 sepE = sepE_ni if run == "ni" else sepE_ru
-sepE_ref = sepE - 14
+sepE_ref = sepE
 #lines = [(852, 864), (870, 877)]    # old conditions?
 lines = [(463.5, 471.5), (485.5, 492.5), (864, 872), (882, 887)]
+
+plt.figure(figsize=(10, 7))
+
 
 def eels_atan_fit(x, a, c, e):
     return a*np.arctan((x - 855)) + c * np.arctan((x - 872)) + e
@@ -88,27 +93,32 @@ def eels_atan_fit(x, a, c, e):
 for i in range(len(refs)):  # 'refs' is a list containing the reference spectra's intensities
     energies = ref_energies[i]
     mask = np.ones_like(energies, dtype=bool)
+
+
     for low, high in lines:
         mask &= ~((energies >= low) & (energies <= high))
     popt, pcov = sp.optimize.curve_fit(eels_atan_fit, energies[mask], refs[i][mask])
     if i < 2:
-        plt.plot(energies, refs[i] - eels_atan_fit(energies, *popt), label=ref_names[i])
+        refs[i] -= eels_atan_fit(energies, *popt)
+        # normalising
+        refs[i] -= np.min(refs[i])
+        refs[i] /= np.max(refs[i])
+        plt.plot(energies, refs[i], label=ref_names[i])
     else:
         plt.plot(energies, refs[i], label=ref_names[i])
     #plt.plot(energies, eels_atan_fit(energies, *popt))
     #plt.plot(energies, refs[i])
 
-"""
-plt.axvline(x=sepE_ref, color='r', linestyle='--', label='Seperation Energy')
+#plt.axvline(x=sepE_ref, color='r', linestyle='--', label='Seperation Energy')
 plt.xlabel('Energy in eV')
 plt.ylabel('Intensity (arbitrary units)')
 plt.legend()
 plt.grid()
-plt.title('Reference spectra')
+plt.title('Reference spectrum')
 print('\nPlotted reference spectra.')
 plt.savefig(f'Presentation_images\\Reference spectra', dpi=200)
 plt.show()
-"""
+
 
 # -------------------- #
 # Selecting experiment number and ROI to extract the energy spectrum
@@ -116,7 +126,7 @@ plt.show()
 
 exp_id = "1751"             # 4-digit experiment ID from folder name (e.g. '20260918_1750_...')
 subfolder = "background-corrected"
-normalize_keithley = True   # Set to False if your exported TIFFs are already normalized
+normalize_keithley = False   # Set to False if your exported TIFFs are already normalized
 
 # ROI bounds in pixel coordinates (slice uses data[:, y_min:y_max, x_min:x_max])
 x_min, x_max = 245, 246
@@ -153,6 +163,10 @@ else:
 scan_file = os.path.join(exp_path, "scan_1.txt")
 energies = np.loadtxt(scan_file, delimiter=";", skiprows=1, usecols=0)
 keithley = np.loadtxt(scan_file, delimiter=";", skiprows=1, usecols=4)
+
+
+energies -= sys_shift
+
 
 if len(energies) != data.shape[0]:
     raise ValueError(
@@ -196,8 +210,8 @@ fig.colorbar(im, ax=ax_img, fraction=0.046, pad=0.04)
 ax_spec.plot(
     energies,
     roi_mean_spec,
-    color="navy",
-    label=f"ROI mean (x:{x_min}-{x_max}, y:{y_min}-{y_max})"
+    color="orange",
+    label=f"Pixel (x={x_min}, y={y_min})"
 )
 """
 ax_spec.fill_between(
@@ -212,21 +226,35 @@ ax_spec.fill_between(
 ax_spec.axvline(x=sepE, color="r", linestyle="--", label="Separation Energy")
 ax_spec.set_xlabel("Energy in eV")
 ax_spec.set_ylabel("Intensity (arbitrary units)")
-ax_spec.set_title(f"{exp_id} with ROI")
+ax_spec.set_title(f"Pixel Spectrum")
 ax_spec.grid(True)
 ax_spec.legend()
 
 plt.tight_layout()
 os.makedirs("Presentation_images", exist_ok=True)
-plt.savefig(os.path.join("Presentation_images", f"ROI_spectrum_{exp_id}.png"), dpi=200)
+plt.savefig(os.path.join("Presentation_images", f"{exp_id}_ROI_spectrum.png"), dpi=200)
 plt.show()
 
 
-plt.figure(figsize=(10, 4))
-plt.plot(energies, roi_mean_spec, color="orange", label=f"Pixel spectrum (on particle), experiment {exp_id}")
+# single pixel spectrum
+plt.figure(figsize=(10, 7))
+plt.plot(energies, roi_mean_spec, color="orange", label=f"Pixel on particle; (x={x_min}, y={y_min})")
 plt.xlabel('Energy in eV')
 plt.ylabel('Intensity (arbitrary units)')
 plt.legend()
 plt.grid()
-plt.savefig(f'Presentation_images\\ROI_spectrum_{exp_id} single pixel.png', dpi=200)
+plt.title(f'Single Pixel Spectrum, Nr. {exp_id}')
+plt.savefig(f'Presentation_images\\{exp_id}_ROI_spectrum single pixel.png', dpi=200)
 plt.show()
+
+
+"""
+# compare singel pixel spectrum to reference spectrum
+fig = plt.figure(figsize=(10, 10))
+
+plt.subplot(2, 1, 1)  # rows, columns, position
+plt.imshow(wlr_map, vmin=vmin, vmax=vmax, cmap="viridis")
+plt.colorbar()
+plt.axis('off')  # Hide the axis labels
+plt.title(f'White Line Ratio (L3/L2)')
+"""
