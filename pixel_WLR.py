@@ -5,14 +5,13 @@ Die L2+L3 Peak-Struktur werden White Lines genannt.
 Ratios der Integrale bilden.
 
 Noch nicht fertig. Ergänzt & Leistung verbessert mit Gemini.
-(Stand: 04.11.2026)
+(Stand: 01.12.2026)
 """
 import numpy as np
 import os
 import tifffile as tiff
 import scipy as sp
 import matplotlib.pyplot as plt
-import copy
 import pandas as pd
 
 # user
