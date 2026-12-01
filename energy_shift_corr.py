@@ -1,624 +1,842 @@
 import os
 import re
-import warnings
-from typing import List, Optional, Sequence, Tuple, Union
+from dataclasses import dataclass
+from typing import List, Literal, Optional, Sequence, Tuple, Union
 
 import matplotlib.pyplot as plt
-from mpl_toolkits.axes_grid1 import make_axes_locatable
 import numpy as np
 import scipy.ndimage as ndimage
 import scipy.signal as signal
 import tifffile as tiff
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 
-def sample_id_from_name(name: str) -> str:
-    base = os.path.basename(os.path.normpath(name))
-    m = re.match(r"^\d{8}_(\d{4})(?:_|$)", base)
-    return m.group(1) if m else base
+@dataclass
+class DispersionPlane:
+    """
+    2D linear peak-energy model: E_peak(x, y) = a * x + b * y + c
+    with x = column (left -> right), y = row (top -> bottom).
+
+    Fiji-convention shift slopes:
+        delta_E(x, y) = E_ref - E_peak(x, y) = a_corr * (x - xc) + b_corr * (y - yc)
+        where a_corr = -a, b_corr = -b.
+    """
+    a: float
+    b: float
+    c: float
+    e_ref: float
+    xc: float
+    yc: float
+    r_squared: float
+    rms_ev: float
+    e_peak_global: float
+    search_window: Tuple[float, float]
+    pre_window: Tuple[float, float]
+    bin_x: np.ndarray
+    bin_y: np.ndarray
+    bin_e: np.ndarray
+    selected_bin_mask: np.ndarray
+
+    @property
+    def a_corr(self) -> float:
+        return -self.a
+
+    @property
+    def b_corr(self) -> float:
+        return -self.b
+
+    def evaluate_peak(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return self.a * x + self.b * y + self.c
+
+    def energy_offset(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Returns delta_E(x, y) = E_ref - E_peak(x, y); zero at detector center."""
+        return self.e_ref - self.evaluate_peak(x, y)
 
 
-def _natural_key(text: str):
-    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", text)]
+def extract_energy_from_filename(filename: str, min_valid_ev: float = 200.0) -> Optional[float]:
+    """Extracts photon energy (eV) from filenames like '..._860.0.tiff'."""
+    match = re.search(r"_(\d+(?:\.\d+)?)\.tiff?$", filename, re.IGNORECASE)
+    if match:
+        val = float(match.group(1))
+        if val >= min_valid_ev:
+            return val
+    try:
+        stem = os.path.splitext(filename)[0]
+        val = float(stem[-5:])
+        if val >= min_valid_ev:
+            return val
+    except ValueError:
+        pass
+    return None
 
 
-def select_folders(
+def extract_sample_id(folder_name: str) -> str:
+    """Extracts 4-digit sample ID (e.g., '1808') from standard folder names."""
+    match = re.search(r"(?:^|_)(\d{4})(?:_|$)", folder_name)
+    if match:
+        return match.group(1)
+    if len(folder_name) >= 13 and folder_name[9:13].isdigit():
+        return folder_name[9:13]
+    return folder_name
+
+
+def select_measurement_folders(
     datapath: str,
-    selection: Optional[Union[str, int, Sequence[Union[str, int]]]] = "all",
+    selection: Optional[Union[str, Sequence[str]]] = "all",
 ) -> List[str]:
-    folders = sorted(
-        f for f in os.listdir(datapath)
-        if not f.startswith("._") and os.path.isdir(os.path.join(datapath, f))
+    """Selects one sample ID, a list of IDs, interactive terminal choice, or all folders."""
+    all_folders = sorted(
+        name for name in os.listdir(datapath)
+        if not name.startswith("._") and os.path.isdir(os.path.join(datapath, name))
     )
-    if selection is None or (isinstance(selection, str) and selection.strip().lower() == "all"):
-        return folders
+    if selection is None or (isinstance(selection, str) and selection.lower() == "all"):
+        return all_folders
 
-    if isinstance(selection, str) and selection.strip().lower() == "interactive":
-        for i, f in enumerate(folders, 1):
-            print(f"  [{i:2d}] {sample_id_from_name(f)} | {f}")
-        raw = input("Enter 'all', sample IDs (e.g. 1756, 1779), or list numbers: ").strip()
-        if not raw or raw.lower() == "all":
-            return folders
-        tokens: List[Union[str, int]] = [t.strip() for t in raw.split(",") if t.strip()]
-    else:
-        tokens = [selection] if isinstance(selection, (str, int)) else list(selection)
+    if isinstance(selection, str) and selection.lower() == "interactive":
+        print("Available measurement folders:")
+        for idx, name in enumerate(all_folders):
+            print(f"  [{idx:2d}] {name} (ID={extract_sample_id(name)})")
+        raw = input("Enter indices/IDs separated by commas, or 'all': ").strip()
+        if raw.lower() == "all":
+            return all_folders
+        tokens = [t.strip() for t in raw.split(",") if t.strip()]
+        chosen: List[str] = []
+        for tok in tokens:
+            if tok.isdigit() and int(tok) < len(all_folders):
+                chosen.append(all_folders[int(tok)])
+            else:
+                chosen.extend(
+                    f for f in all_folders if extract_sample_id(f) == tok or tok in f
+                )
+        return sorted(set(chosen))
 
-    chosen, seen = [], set()
-    for t in tokens:
-        s = str(t).strip()
-        hits = [f for f in folders if sample_id_from_name(f) == s or f == s]
-        if not hits and s.isdigit() and 1 <= int(s) <= len(folders):
-            hits = [folders[int(s) - 1]]
-        for h in hits:
-            if h not in seen:
-                chosen.append(h)
-                seen.add(h)
-    if not chosen:
-        raise ValueError(f"No folders matched selection={selection!r} in '{datapath}'.")
-    return chosen
+    targets = [selection] if isinstance(selection, str) else list(selection)
+    matched = [
+        f for f in all_folders
+        if any(extract_sample_id(f) == str(t) or str(t) in f for t in targets)
+    ]
+    if not matched:
+        raise FileNotFoundError(f"No folders matched selection={selection!r} in {datapath}")
+    return matched
 
 
-def load_stack(folder_path: str, input_subfolder: str) -> Tuple[np.ndarray, np.ndarray]:
+def load_stack(
+    folder_path: str,
+    input_subfolder: str = "background-corrected",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Loads a (N_E, H, W) TIFF stack sorted by strictly ascending energy.
+    Applies Keithley I0 normalization only when loading raw 'drift-correction' stacks.
+    """
     tiff_dir = os.path.join(folder_path, input_subfolder)
     if not os.path.isdir(tiff_dir):
-        raise FileNotFoundError(f"missing '{input_subfolder}' folder")
+        raise FileNotFoundError(f"Input subfolder not found: {tiff_dir}")
 
-    files = sorted(
-        (f for f in os.listdir(tiff_dir) if not f.startswith("._") and f.lower().endswith((".tif", ".tiff"))),
-        key=_natural_key,
+    tiff_files = sorted(
+        f for f in os.listdir(tiff_dir)
+        if not f.startswith("._") and f.lower().endswith((".tif", ".tiff"))
     )
-    imgs, energies_fn, valid_idx = [], [], []
-    for idx, fname in enumerate(files):
-        fpath = os.path.join(tiff_dir, fname)
-        if os.path.getsize(fpath) == 0:
-            continue
-        try:
-            imgs.append(tiff.imread(fpath).astype(np.float32))
-        except Exception:
-            continue
-        valid_idx.append(idx)
-        m = re.search(r"_(\d+(?:\.\d+)?)\.tiff?$", fname, re.IGNORECASE)
-        if m and float(m.group(1)) >= 200.0:
-            energies_fn.append(float(m.group(1)))
+    if len(tiff_files) < 5:
+        raise RuntimeError(f"Fewer than 5 TIFF frames in {tiff_dir}")
 
-    if len(imgs) < 7:
-        raise ValueError("< 7 valid TIFF frames")
+    frames: List[np.ndarray] = []
+    parsed_energies: List[Optional[float]] = []
+    for fname in tiff_files:
+        frames.append(tiff.imread(os.path.join(tiff_dir, fname)).astype(np.float32))
+        parsed_energies.append(extract_energy_from_filename(fname))
 
-    stack = np.asarray(imgs, dtype=np.float32)
+    stack = np.stack(frames, axis=0)
     scan_file = os.path.join(folder_path, "scan_1.txt")
 
-    if len(energies_fn) == len(imgs):
-        energies = np.asarray(energies_fn, dtype=np.float64)
-        idx_used = valid_idx
+    if all(e is not None for e in parsed_energies):
+        energies = np.array(parsed_energies, dtype=np.float64)
     else:
         if not os.path.isfile(scan_file):
-            raise FileNotFoundError("cannot parse energies and scan_1.txt is missing")
-        e_all = np.atleast_1d(np.loadtxt(scan_file, delimiter=";", skiprows=1, usecols=0))
-        idx_used = [i for i in valid_idx if i < len(e_all)]
-        energies, stack = e_all[idx_used], stack[: len(idx_used)]
+            raise FileNotFoundError(f"Cannot infer energies from filenames and missing {scan_file}")
+        energies = np.loadtxt(scan_file, delimiter=";", skiprows=1, usecols=0, dtype=np.float64)
+        n = min(len(stack), len(energies))
+        stack = stack[:n]
+        energies = energies[:n]
 
-    if input_subfolder == "drift-correction" and os.path.isfile(scan_file):
-        k_all = np.atleast_1d(np.loadtxt(scan_file, delimiter=";", skiprows=1, usecols=4))
-        idx_k = [i for i in idx_used if i < len(k_all)]
-        k_vals = k_all[idx_k].astype(np.float32)
-        if len(k_vals) >= 7 and not np.any(k_vals == 0):
-            energies, stack = energies[: len(k_vals)], stack[: len(k_vals)] / k_vals[:, None, None]
+    if input_subfolder.lower() == "drift-correction" and os.path.isfile(scan_file):
+        keithley = np.loadtxt(scan_file, delimiter=";", skiprows=1, usecols=4, dtype=np.float64)
+        n = min(len(stack), len(energies), len(keithley))
+        keithley = np.where(np.abs(keithley[:n]) > 1e-12, keithley[:n], np.nan)
+        stack = (stack[:n] / keithley[:, None, None]).astype(np.float32)
+        energies = energies[:n]
 
+    # Sort ascending & deduplicate identical energies
     order = np.argsort(energies)
-    energies, stack = energies[order], stack[order]
+    energies = energies[order]
+    stack = stack[order]
+
     if not np.all(np.diff(energies) > 0):
-        uniq_e, inv = np.unique(energies, return_inverse=True)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            stack = np.stack([np.nanmean(stack[inv == i], axis=0) for i in range(len(uniq_e))]).astype(np.float32)
-        energies = uniq_e
+        unique_e, inv = np.unique(energies, return_inverse=True)
+        dedup = np.empty((len(unique_e), stack.shape[1], stack.shape[2]), dtype=np.float32)
+        for k in range(len(unique_e)):
+            dedup[k] = np.nanmean(stack[inv == k], axis=0)
+        energies, stack = unique_e, dedup
 
     return energies, stack
 
 
-def valid_pixel_mask(stack: np.ndarray, dead_left_cols: int = 10) -> np.ndarray:
-    finite = np.all(np.isfinite(stack), axis=0)
+def compute_valid_mask(stack: np.ndarray, dead_left_cols: int = 10) -> np.ndarray:
+    """Excludes NaN/Inf pixels, dead left detector columns, and drift-zero borders."""
+    finite_mask = np.all(np.isfinite(stack), axis=0)
     any_zero = np.any(stack == 0, axis=0)
-    mask = (finite & ~any_zero) if np.mean(finite & ~any_zero) > 0.4 else (finite & ~np.all(stack == 0, axis=0))
-    mask = ndimage.binary_fill_holes(mask) & finite
+    all_zero = np.all(stack == 0, axis=0)
+
+    if np.mean(finite_mask & ~any_zero) > 0.35:
+        valid = finite_mask & ~any_zero
+    else:
+        valid = finite_mask & ~all_zero
+
+    valid = ndimage.binary_fill_holes(valid) & finite_mask
     if dead_left_cols > 0:
-        mask[:, :dead_left_cols] = False
-    return mask
+        valid[:, :dead_left_cols] = False
+    return valid
 
 
-def _parabolic_peak(e: np.ndarray, y: np.ndarray, k: int) -> float:
-    """3-point parabolic sub-slice refinement around the snapped maximum index k."""
-    e0 = float(e[k])
-    if k <= 0 or k >= len(e) - 1:
-        return e0
-    hm, hp = float(e[k - 1] - e0), float(e[k + 1] - e0)
-    if hm >= 0 or hp <= 0:
-        return e0
-    dm, dp = float(y[k - 1] - y[k]), float(y[k + 1] - y[k])
-    a = (dp / hp - dm / hm) / (hp - hm)
-    if a >= -1e-12:
-        return e0
-    b = dp / hp - a * hp
-    return e0 + float(np.clip(-b / (2.0 * a), 0.5 * hm, 0.5 * hp))
-
-
-def _log_otsu_threshold(values: np.ndarray) -> float:
-    """Automatic log-compressed Otsu threshold separating Ni particles from background."""
-    pos = values[np.isfinite(values) & (values > 0)]
-    if len(pos) < 10:
-        return 0.0
-    scale = max(float(np.median(pos)), 1e-12)
-    z = np.log1p(pos / scale)
-    hist, edges = np.histogram(z, bins=128)
-    hist = hist.astype(np.float64)
-    centers = 0.5 * (edges[:-1] + edges[1:])
-
-    w0 = np.cumsum(hist)
-    w1 = w0[-1] - w0
-    m0 = np.cumsum(hist * centers)
-    valid = (w0 > 0) & (w1 > 0)
-    if not np.any(valid):
-        return float(np.median(pos))
-    mu0 = np.where(valid, m0 / np.maximum(w0, 1e-12), 0.0)
-    mu1 = np.where(valid, (m0[-1] - m0) / np.maximum(w1, 1e-12), 0.0)
-    z_thresh = float(centers[int(np.argmax(w0 * w1 * (mu0 - mu1) ** 2))])
-    return float(scale * np.expm1(z_thresh))
-
-
-def _find_seed_peak(energies: np.ndarray, spec: np.ndarray, is_ni: bool) -> float:
-    """Finds the primary L3 (Ni) or M3 (Ru) peak on a center-averaged spectrum."""
-    de = 0.02
-    e_fine = np.arange(float(energies[0]), float(energies[-1]) + 1e-9, de)
-    sigma = (0.18 if is_ni else 0.35) / de
-    s_fine = ndimage.gaussian_filter1d(np.interp(e_fine, energies, spec), sigma=sigma, mode="nearest")
-    detrend = s_fine - np.interp(e_fine, [e_fine[0], e_fine[-1]], [s_fine[0], s_fine[-1]])
-
-    interior = (e_fine >= e_fine[0] + 1.5) & (e_fine <= e_fine[-1] - 1.5)
-    idx_int = np.where(interior)[0] if np.any(interior) else np.arange(len(e_fine))
-    dyn = float(np.max(detrend[idx_int]) - np.min(detrend[idx_int]))
-
-    peaks, _ = signal.find_peaks(detrend, prominence=0.12 * dyn, distance=int(round(1.0 / de)))
-    peaks = peaks[interior[peaks]]
-    if not len(peaks):
-        k_main = int(idx_int[int(np.argmax(detrend[idx_int]))])
-    else:
-        k_max = int(peaks[int(np.argmax(detrend[peaks]))])
-        k_main = k_max
-        if is_ni:
-            h_max = float(detrend[k_max])
-            lower = [
-                int(kp) for kp in peaks
-                if 1.2 <= (e_fine[k_max] - e_fine[kp]) <= 3.2 and detrend[kp] >= 0.40 * h_max
-            ]
-            if lower:
-                k_main = max(lower, key=lambda kp: detrend[kp])
-    return _parabolic_peak(e_fine, detrend, k_main)
-
-
-def _snap_peak_energy(
-    energies: np.ndarray,
-    spec: np.ndarray,
-    win_lo: float,
-    win_hi: float,
-    is_ni: bool,
-    subslice_refine: bool = True,
-) -> float:
-    """Snaps to maximum intensity within [win_lo, win_hi], rejecting boundary hits."""
-    idx = np.where((energies >= win_lo) & (energies <= win_hi))[0]
-    if len(idx) < 3:
-        return np.nan
-    sub_e = energies[idx]
-    if is_ni:
-        sub_y = spec[idx]
-    else:
-        step = max(float(np.median(np.diff(energies))), 1e-3)
-        sub_y = ndimage.gaussian_filter1d(spec, sigma=0.25 / step, mode="nearest")[idx]
-
-    k = int(np.argmax(sub_y))
-    if k == 0 or k == len(sub_e) - 1:
-        return np.nan
-    return _parabolic_peak(sub_e, sub_y, k) if subslice_refine else float(sub_e[k])
-
-
-def _fit_plane_with_mad(
-    x: np.ndarray, y: np.ndarray, e: np.ndarray, mad_clip: float = 2.5
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Unweighted least-squares 2D linear plane E = a*x + b*y + c with 1-pass MAD clipping."""
-    design = np.column_stack([x, y, np.ones_like(x)])
-    coeffs, _, _, _ = np.linalg.lstsq(design, e, rcond=None)
-    res = e - design @ coeffs
-    med_r = float(np.median(res))
-    mad = float(np.median(np.abs(res - med_r)))
-    inliers = np.ones(len(e), dtype=bool)
-    if mad > 1e-9:
-        inl = np.abs(res - med_r) <= mad_clip * 1.4826 * mad
-        if int(np.sum(inl)) >= 4 and np.linalg.matrix_rank(design[inl]) == 3:
-            inliers = inl
-            coeffs, _, _, _ = np.linalg.lstsq(design[inl], e[inl], rcond=None)
-    return coeffs, inliers
-
-
-def fit_dispersion_plane(
-    energies: np.ndarray,
+def bin_stack_spatial(
     stack: np.ndarray,
     valid_mask: np.ndarray,
-    is_ni: bool,
     bin_size: int = 16,
-    subslice_refine: bool = True,
-    mad_clip: float = 2.5,
-) -> dict:
-    """
-    Replicates Fiji's Energy Shift Calibration (PEEM) without manual ROI selection:
-      - Ni: auto-selects particle bins via log-Otsu on (L3 peak - pre-edge) with intensity-weighted centers.
-      - Ru: uses all valid FOV bins (unconstrained to particles).
-      - Fits measured peak plane E_peak(x, y) = a_peak*x + b_peak*y + c_peak via 2-pass max-intensity snap.
-      - Stores both E_peak slopes and Fiji's correction-shift convention (a_corr = -a_peak, b_corr = -b_peak),
-        where delta_E(x, y) = E_ref - E_peak(x, y) = a_corr*(x - xc) + b_corr*(y - yc).
-    """
+    min_valid_fraction: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bins (N_E, H, W) into superpixels using valid pixels only and exact valid centroids."""
     n_e, h, w = stack.shape
     hb, wb = h // bin_size, w // bin_size
     hc, wc = hb * bin_size, wb * bin_size
 
     sub_s = stack[:, :hc, :wc].reshape(n_e, hb, bin_size, wb, bin_size)
     sub_m = valid_mask[:hc, :wc].reshape(hb, bin_size, wb, bin_size)
-    counts = sub_m.sum(axis=(1, 3))
-    bin_ok = counts >= 0.5 * bin_size * bin_size
 
-    safe = np.where(sub_m[None, :, :, :, :], np.nan_to_num(sub_s, nan=0.0), 0.0)
-    binned = (safe.sum(axis=(2, 4)) / np.maximum(counts[None, :, :], 1)).astype(np.float64)
+    counts = sub_m.sum(axis=(1, 3))
+    bin_ok = counts >= (min_valid_fraction * bin_size * bin_size)
+    denom = np.maximum(counts, 1).astype(np.float64)
+
+    safe_s = np.where(sub_m[None, :, :, :, :], np.nan_to_num(sub_s, nan=0.0), 0.0)
+    binned = (safe_s.sum(axis=(2, 4)) / denom[None, :, :]).astype(np.float64)
+    binned[:, ~bin_ok] = np.nan
 
     yy_full, xx_full = np.mgrid[0:hc, 0:wc]
     xx_b = xx_full.reshape(hb, bin_size, wb, bin_size).astype(np.float64)
     yy_b = yy_full.reshape(hb, bin_size, wb, bin_size).astype(np.float64)
-    denom = np.maximum(counts, 1)
     gx = np.where(sub_m, xx_b, 0.0).sum(axis=(1, 3)) / denom
     gy = np.where(sub_m, yy_b, 0.0).sum(axis=(1, 3)) / denom
 
+    return binned, bin_ok, gx, gy
+
+
+def _parabolic_peak(energies: np.ndarray, spec: np.ndarray, k: int) -> float:
+    """General 3-point quadratic peak refinement supporting non-uniform energy steps."""
+    e0 = float(energies[k])
+    if k <= 0 or k >= len(energies) - 1:
+        return e0
+    hm = float(energies[k - 1] - e0)
+    hp = float(energies[k + 1] - e0)
+    dm = float(spec[k - 1] - spec[k])
+    dp = float(spec[k + 1] - spec[k])
+    if abs(hm) < 1e-12 or abs(hp) < 1e-12 or abs(hp - hm) < 1e-12:
+        return e0
+    aa = (dp / hp - dm / hm) / (hp - hm)
+    bb = dp / hp - aa * hp
+    if aa >= -1e-12:
+        return e0
+    delta = float(np.clip(-bb / (2.0 * aa), 0.5 * hm, 0.5 * hp))
+    return e0 + delta
+
+
+def _otsu_threshold(values: np.ndarray, nbins: int = 128) -> float:
+    """1D Otsu threshold on finite 1D values."""
+    vals = values[np.isfinite(values)]
+    if len(vals) < 4 or np.ptp(vals) < 1e-12:
+        return float(np.median(vals)) if len(vals) else 0.0
+    hist, edges = np.histogram(vals, bins=nbins)
+    hist = hist.astype(np.float64)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    w1 = np.cumsum(hist)
+    w2 = np.cumsum(hist[::-1])[::-1]
+    m1 = np.cumsum(hist * centers) / np.maximum(w1, 1e-12)
+    m2 = (np.cumsum((hist * centers)[::-1]) / np.maximum(w2[::-1], 1e-12))[::-1]
+    between = w1[:-1] * w2[1:] * (m1[:-1] - m2[1:]) ** 2
+    idx = int(np.argmax(between))
+    return float(centers[idx])
+
+
+def detect_shifted_peak_window(
+    energies: np.ndarray,
+    binned: np.ndarray,
+    bin_ok: np.ndarray,
+    is_ni: bool,
+) -> Tuple[float, Tuple[float, float], Tuple[float, float]]:
+    """
+    Data-driven, shift-invariant white-line detection (works even if the beamline
+    shifted the spectrum by several eV or >10 eV).
+
+    Returns:
+        e_peak_global: Detected global primary L3 (Ni) or M3 (Ru) peak energy (eV)
+        search_window: (w_lo, w_hi) around e_peak_global
+        pre_window:    (pre_lo, pre_hi) baseline energy interval before the edge
+    """
+    valid_specs = binned[:, bin_ok]  # (N_E, N_valid_bins)
+    if valid_specs.shape[1] == 0:
+        raise RuntimeError("No valid binned superpixels found in valid_mask.")
+
+    # Use top 15% highest-contrast bins across the ENTIRE energy scan so sparse Ni
+    # particles dominate over empty substrate regardless of peak energy position.
+    trim = 2 if len(energies) > 12 else 0
+    core_specs = valid_specs[trim:len(energies) - trim] if trim else valid_specs
+    bin_contrast = np.nanpercentile(core_specs, 95, axis=0) - np.nanpercentile(core_specs, 15, axis=0)
+    finite_c = np.isfinite(bin_contrast)
+    if not np.any(finite_c):
+        raise RuntimeError("All binned spectra contain non-finite values.")
+
+    top_thresh = np.percentile(bin_contrast[finite_c], 85.0)
+    top_sel = finite_c & (bin_contrast >= top_thresh)
+    rep_spec = np.nanmean(valid_specs[:, top_sel], axis=1)
+
+    # Smooth gently to suppress single-frame spikes without moving the peak
+    de_med = float(np.median(np.diff(energies)))
+    sigma_pts = max(0.8, min(2.0, 0.25 / max(de_med, 1e-6)))
+    smooth = ndimage.gaussian_filter1d(rep_spec, sigma=sigma_pts, mode="nearest")
+
+    # Exclude secondary L2 / M2 edge (~17-22 eV higher) if the scan is wide enough
+    e_span = float(energies[-1] - energies[0])
+    e_upper_primary = energies[0] + 0.62 * e_span if e_span > 25.0 else energies[-1]
+    primary_mask = (energies >= energies[0] + 1.5 * de_med) & (energies <= e_upper_primary)
+    if int(np.sum(primary_mask)) < 5:
+        primary_mask = np.ones(len(energies), dtype=bool)
+
+    dyn_range = float(np.nanpercentile(smooth[primary_mask], 98) - np.nanpercentile(smooth[primary_mask], 10))
+    peaks, props = signal.find_peaks(smooth, prominence=max(0.15 * dyn_range, 1e-9))
+
+    # Keep peaks strictly inside the primary edge region
+    prim_peaks = [p for p in peaks if primary_mask[p] and (1 <= p <= len(energies) - 2)]
+    if prim_peaks:
+        prom_map = {int(p): float(pr) for p, pr in zip(peaks, props["prominences"])}
+        max_prom = max(prom_map[p] for p in prim_peaks)
+        strong = [p for p in prim_peaks if prom_map[p] >= 0.35 * max_prom]
+        if is_ni:
+            # Lowest-energy strong peak in the L3 region locks onto the main L3 peak
+            # rather than the ~2 eV higher Ni2+ multiplet.
+            k_best = min(strong)
+        else:
+            # Dominant M3 peak for Ru
+            k_best = max(strong, key=lambda p: prom_map[p])
+    else:
+        # Fallback: argmax inside primary region
+        prim_idx = np.where(primary_mask)[0]
+        k_best = int(prim_idx[int(np.argmax(smooth[prim_idx]))])
+
+    e_peak_global = _parabolic_peak(energies, smooth, k_best)
+
+    # Build search window relative to the detected peak
+    if is_ni:
+        w_lo = max(float(energies[0]), e_peak_global - 2.5)
+        w_hi = min(float(energies[-1]), e_peak_global + 1.8)
+    else:
+        w_lo = max(float(energies[0]), e_peak_global - 4.0)
+        w_hi = min(float(energies[-1]), e_peak_global + 4.0)
+
+    # Build pre-edge baseline window relative to the detected peak
+    pre_lo = max(float(energies[0]), e_peak_global - 10.0)
+    pre_hi = max(pre_lo + 3.0 * de_med, e_peak_global - 3.5)
+    pre_mask = (energies >= pre_lo) & (energies <= pre_hi)
+    if int(np.sum(pre_mask)) < 4:
+        # Fallback if the shifted peak sits very close to the scan's lower boundary:
+        # use the lowest-energy 15% of frames (at least 4 frames)
+        n_pre = max(4, int(0.15 * len(energies)))
+        pre_lo = float(energies[0])
+        pre_hi = float(energies[min(n_pre - 1, len(energies) - 1)])
+
+    return float(e_peak_global), (float(w_lo), float(w_hi)), (float(pre_lo), float(pre_hi))
+
+
+def _find_bin_peak_padded(
+    energies: np.ndarray,
+    spec: np.ndarray,
+    search_window: Tuple[float, float],
+    is_ni: bool,
+    pad_ev: float = 2.5,
+) -> float:
+    """
+    Smooths a padded energy slice BEFORE searching inside search_window so
+    neighboring shoulders (like Ni2+) cannot create fake boundary maxima.
+    """
+    pad_mask = (energies >= search_window[0] - pad_ev) & (energies <= search_window[1] + pad_ev)
+    idx_pad = np.where(pad_mask)[0]
+    if len(idx_pad) < 5:
+        return np.nan
+
+    e_pad = energies[idx_pad]
+    s_pad = spec[idx_pad]
+    if not np.all(np.isfinite(s_pad)):
+        return np.nan
+
+    de_med = float(np.median(np.diff(e_pad)))
+    sigma_pts = max(0.8, min(2.0, (0.25 if is_ni else 0.45) / max(de_med, 1e-6)))
+    s_smooth = ndimage.gaussian_filter1d(s_pad, sigma=sigma_pts, mode="nearest")
+
+    in_win = (e_pad >= search_window[0]) & (e_pad <= search_window[1])
+    peaks, props = signal.find_peaks(s_smooth, prominence=1e-9)
+    win_peaks = [
+        (int(p), float(pr))
+        for p, pr in zip(peaks, props["prominences"])
+        if in_win[p] and (1 <= p <= len(e_pad) - 2)
+    ]
+
+    if not win_peaks:
+        return np.nan
+
+    if is_ni:
+        # Prefer the lowest-energy strong peak inside the L3 window (avoids Ni2+ pull)
+        max_pr = max(pr for _, pr in win_peaks)
+        strong = [p for p, pr in win_peaks if pr >= 0.35 * max_pr]
+        k_best = min(strong)
+    else:
+        k_best = max(win_peaks, key=lambda item: item[1])[0]
+
+    return _parabolic_peak(e_pad, s_smooth, k_best)
+
+
+def fit_dispersion_plane_fiji_style(
+    energies: np.ndarray,
+    stack: np.ndarray,
+    valid_mask: np.ndarray,
+    bin_size: int = 16,
+    mad_clip: float = 3.5,
+    min_bins_required: int = 6,
+) -> DispersionPlane:
+    """
+    Shift-invariant particle selection + 2D linear plane fit anchored at detector center.
+    - Ni (> 600 eV): Log-Otsu particle selection on the dynamically detected L3 jump.
+    - Ru (<= 600 eV): Unconstrained valid FOV bins around the dynamically detected M3 peak.
+    """
+    _, h, w = stack.shape
     xc, yc = 0.5 * w, 0.5 * h
+    is_ni = float(np.mean(energies)) > 600.0
 
-    # Step 1: Locate primary peak near detector center
-    r_norm = np.hypot((gx - xc) / (0.5 * w), (gy - yc) / (0.5 * h))
-    seed_mask = (bin_ok & (r_norm <= 0.45)) if int(np.sum(bin_ok & (r_norm <= 0.45))) >= 12 else bin_ok
-    seed_specs = binned[:, seed_mask]
+    binned, bin_ok, gx, gy = bin_stack_spatial(stack, valid_mask, bin_size=bin_size)
+
+    # 1. Shift-invariant white-line & pre-edge detection
+    e_peak_global, base_win, pre_win = detect_shifted_peak_window(energies, binned, bin_ok, is_ni=is_ni)
+    pre_mask = (energies >= pre_win[0]) & (energies <= pre_win[1])
+    jump_band = (energies >= e_peak_global - (2.5 if is_ni else 4.0)) & (
+        energies <= e_peak_global + (3.5 if is_ni else 4.5)
+    )
+    if not np.any(jump_band):
+        jump_band = np.ones(len(energies), dtype=bool)
+
+    # 2. Bin selection (Log-Otsu for Ni particles, full valid FOV for Ru)
+    pre_level = np.nanmedian(binned[pre_mask], axis=0)
+    peak_level = np.nanmax(binned[jump_band], axis=0)
+    jump_map = peak_level - pre_level
+
+    # Noise estimate from pre-edge (or full scan fallback)
+    noise_src = binned[pre_mask] if int(np.sum(pre_mask)) >= 5 else binned
+    diffs = np.diff(noise_src, axis=0)
+    mad_d = np.nanmedian(np.abs(diffs - np.nanmedian(diffs, axis=0, keepdims=True)), axis=0)
+    sigma_map = np.maximum((mad_d / 0.6745) / np.sqrt(2.0), 1e-12)
+    snr_map = jump_map / sigma_map
+
     if is_ni:
-        seed_ptp = np.ptp(seed_specs, axis=0)
-        top_seed = seed_ptp >= np.percentile(seed_ptp, 75)
-        center_med = np.median(seed_specs[:, top_seed if np.sum(top_seed) >= 4 else slice(None)], axis=1)
+        pos_mask = bin_ok & np.isfinite(jump_map) & (jump_map > 0)
+        if not np.any(pos_mask):
+            raise RuntimeError(
+                f"No positive absorption jump detected around auto-detected peak {e_peak_global:.2f} eV."
+            )
+        log_jump = np.log1p(np.maximum(jump_map, 0.0))
+        otsu_t = _otsu_threshold(log_jump[pos_mask])
+        sel_mask = pos_mask & (log_jump >= otsu_t) & (snr_map >= 3.0)
+
+        # Fallback if Log-Otsu is overly aggressive on sparse or very bright outliers
+        if int(np.sum(sel_mask)) < max(min_bins_required, 10):
+            cand = pos_mask & (snr_map >= 3.0)
+            if int(np.sum(cand)) >= min_bins_required:
+                p_cut = np.percentile(jump_map[cand], 70.0)
+                sel_mask = cand & (jump_map >= p_cut)
+            else:
+                # Last resort: top 25 valid bins by jump
+                valid_idx = np.where(pos_mask)
+                order = np.argsort(jump_map[valid_idx])[::-1][:max(min_bins_required, 25)]
+                sel_mask = np.zeros_like(bin_ok, dtype=bool)
+                sel_mask[valid_idx[0][order], valid_idx[1][order]] = True
     else:
-        center_med = np.median(seed_specs, axis=1)
-    e_seed = _find_seed_peak(energies, center_med, is_ni=is_ni)
+        sel_mask = bin_ok & np.isfinite(jump_map) & (jump_map > 0) & (snr_map >= 2.0)
+        if int(np.sum(sel_mask)) < min_bins_required:
+            sel_mask = bin_ok & np.isfinite(jump_map)
 
-    # Step 2: Calibration bin selection (Ni = auto particles; Ru = all valid FOV bins)
-    lo_j, hi_j = (2.2, 1.4) if is_ni else (4.0, 4.0)
-    peak_band = (energies >= e_seed - lo_j) & (energies <= e_seed + hi_j)
-    pre_mask = energies < (e_seed - (3.0 if is_ni else 5.0))
-    if int(np.sum(pre_mask)) < 3:
-        pre_mask = energies < (e_seed - lo_j)
-    if not np.any(pre_mask):
-        pre_mask = ~peak_band
-
-    auto_thresh = np.nan
+    # 3. Per-bin peak detection with automatic window widening if dispersion shift is wide
+    candidate_windows: List[Tuple[float, float]] = [base_win]
     if is_ni:
-        bin_jump = np.full((hb, wb), np.nan)
-        bin_snr = np.full((hb, wb), np.nan)
-        for r, c in zip(*np.where(bin_ok)):
-            sp = binned[:, r, c]
-            if not np.all(np.isfinite(sp)):
-                continue
-            bg = float(np.median(sp[pre_mask]))
-            jump = float(np.max(sp[peak_band])) - bg
-            diffs = np.diff(sp[pre_mask]) if int(np.sum(pre_mask)) >= 3 else np.diff(sp)
-            sigma = (float(np.median(np.abs(diffs - np.median(diffs)))) / 0.6745) / np.sqrt(2.0)
-            bin_jump[r, c] = jump
-            bin_snr[r, c] = jump / max(sigma, 1e-12)
-
-        valid_j = bin_ok & np.isfinite(bin_jump) & (bin_jump > 0)
-        if not np.any(valid_j):
-            raise RuntimeError("No positive Ni L3 absorption jump detected.")
-        auto_thresh = _log_otsu_threshold(bin_jump[valid_j])
-        selected_bins = valid_j & (bin_jump >= auto_thresh) & (bin_snr >= 4.0)
-        if int(np.sum(selected_bins)) < 12:
-            auto_thresh = float(np.percentile(bin_jump[valid_j], 85))
-            selected_bins = valid_j & (bin_jump >= auto_thresh)
-
-        # Intensity-weighted (X, Y) particle center inside each Ni bin
-        l3_img = np.nanmax(stack[peak_band], axis=0) - np.nanmedian(stack[pre_mask], axis=0)
-        w_pix = np.where(
-            sub_m,
-            np.maximum(np.nan_to_num(l3_img[:hc, :wc], nan=0.0).reshape(hb, bin_size, wb, bin_size), 0.0),
-            0.0,
-        )
-        w_sum = w_pix.sum(axis=(1, 3))
-        gx = np.where(w_sum > 0, (w_pix * xx_b).sum(axis=(1, 3)) / np.maximum(w_sum, 1e-12), gx)
-        gy = np.where(w_sum > 0, (w_pix * yy_b).sum(axis=(1, 3)) / np.maximum(w_sum, 1e-12), gy)
+        candidate_windows.extend([
+            (max(float(energies[0]), e_peak_global - 3.5), min(float(energies[-1]), e_peak_global + 2.8)),
+            (max(float(energies[0]), e_peak_global - 5.0), min(float(energies[-1]), e_peak_global + 4.0)),
+        ])
     else:
-        selected_bins = bin_ok.copy()
+        candidate_windows.extend([
+            (max(float(energies[0]), e_peak_global - 6.0), min(float(energies[-1]), e_peak_global + 6.0)),
+            (max(float(energies[0]), e_peak_global - 8.0), min(float(energies[-1]), e_peak_global + 8.0)),
+        ])
 
-    rows_s, cols_s = np.where(selected_bins)
-    n_selected = len(rows_s)
-    if n_selected < 4:
-        raise RuntimeError(f"Only {n_selected} calibration bins available (< 4 needed).")
+    rs, cs = np.where(sel_mask)
+    best_pts: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] = (
+        np.array([]), np.array([]), np.array([]), np.array([], dtype=int), np.array([], dtype=int)
+    )
+    used_win = base_win
 
-    # Step 3: Pass 1 - Snap to maximum intensity in primary window & fit initial plane
-    win_lo, win_hi = e_seed - lo_j, e_seed + hi_j
-    x1, y1, e1 = [], [], []
-    for r, c in zip(rows_s, cols_s):
-        ep = _snap_peak_energy(energies, binned[:, r, c], win_lo, win_hi, is_ni=is_ni, subslice_refine=subslice_refine)
-        if np.isfinite(ep):
-            x1.append(gx[r, c])
-            y1.append(gy[r, c])
-            e1.append(ep)
-    if len(e1) < 4:
-        raise RuntimeError(f"Only {len(e1)}/{n_selected} bins had an interior peak in [{win_lo:.2f}, {win_hi:.2f}] eV.")
+    for win in candidate_windows:
+        xs_l, ys_l, es_l, rr_l, cc_l = [], [], [], [], []
+        for r, c in zip(rs, cs):
+            ep = _find_bin_peak_padded(energies, binned[:, r, c], win, is_ni=is_ni)
+            if np.isfinite(ep):
+                xs_l.append(gx[r, c])
+                ys_l.append(gy[r, c])
+                es_l.append(ep)
+                rr_l.append(r)
+                cc_l.append(c)
+        if len(es_l) > len(best_pts[2]):
+            best_pts = (
+                np.asarray(xs_l, dtype=np.float64),
+                np.asarray(ys_l, dtype=np.float64),
+                np.asarray(es_l, dtype=np.float64),
+                np.asarray(rr_l, dtype=int),
+                np.asarray(cc_l, dtype=int),
+            )
+            used_win = win
+        if len(es_l) >= max(min_bins_required, 12):
+            break
 
-    coeffs1, _ = _fit_plane_with_mad(np.asarray(x1), np.asarray(y1), np.asarray(e1), mad_clip=mad_clip)
-
-    # Step 4: Pass 2 - Re-snap each bin around its Pass 1 plane prediction & refit
-    tight_hw = 0.9 if is_ni else 2.0
-    x2, y2, e2, rc2 = [], [], [], []
-    for r, c in zip(rows_s, cols_s):
-        x_c, y_c = float(gx[r, c]), float(gy[r, c])
-        e_pred = float(coeffs1[0] * x_c + coeffs1[1] * y_c + coeffs1[2])
-        ep = _snap_peak_energy(
-            energies, binned[:, r, c], e_pred - tight_hw, e_pred + tight_hw,
-            is_ni=is_ni, subslice_refine=subslice_refine,
+    x_pts, y_pts, e_pts, r_pts, c_pts = best_pts
+    if len(e_pts) < min_bins_required:
+        raise RuntimeError(
+            f"Only {len(e_pts)} valid peak bins detected around {e_peak_global:.2f} eV "
+            f"(window {used_win[0]:.2f}-{used_win[1]:.2f} eV; scan {energies[0]:.2f}-{energies[-1]:.2f} eV)."
         )
-        if np.isfinite(ep):
-            x2.append(x_c)
-            y2.append(y_c)
-            e2.append(ep)
-            rc2.append((r, c))
 
-    if len(e2) < 4:
-        raise RuntimeError(f"Pass-2 peak snap kept only {len(e2)} bins (< 4 needed).")
+    # 4. 2D linear plane fit + MAD outlier rejection
+    design = np.column_stack([x_pts, y_pts, np.ones_like(x_pts)])
+    if np.linalg.matrix_rank(design) < 3:
+        raise RuntimeError("Detected bins are collinear; cannot determine a 2D dispersion plane.")
 
-    x_arr, y_arr, e_arr = np.asarray(x2), np.asarray(y2), np.asarray(e2)
-    coeffs, inliers = _fit_plane_with_mad(x_arr, y_arr, e_arr, mad_clip=mad_clip)
+    coeffs, _, _, _ = np.linalg.lstsq(design, e_pts, rcond=None)
+    resid = e_pts - design @ coeffs
+    med_r = float(np.median(resid))
+    mad = float(np.median(np.abs(resid - med_r)))
 
-    # Measured peak energy plane: E_peak(x, y) = a_peak*x + b_peak*y + c_peak
-    a_peak, b_peak, c_peak = map(float, coeffs)
-    # Fiji correction-shift convention: delta_E(x, y) = E_ref - E_peak(x, y) = a_corr*(x - xc) + b_corr*(y - yc)
-    a_corr, b_corr = -a_peak, -b_peak
+    inlier_mask = np.ones(len(e_pts), dtype=bool)
+    if mad > 1e-9:
+        cand_inliers = np.abs(resid - med_r) <= (mad_clip * 1.4826 * mad)
+        if int(np.sum(cand_inliers)) >= min_bins_required and np.linalg.matrix_rank(design[cand_inliers]) == 3:
+            inlier_mask = cand_inliers
+            coeffs, _, _, _ = np.linalg.lstsq(design[inlier_mask], e_pts[inlier_mask], rcond=None)
 
-    x_in, y_in, e_in = x_arr[inliers], y_arr[inliers], e_arr[inliers]
-    residuals = e_in - (a_peak * x_in + b_peak * y_in + c_peak)
+    x_in = x_pts[inlier_mask]
+    y_in = y_pts[inlier_mask]
+    e_in = e_pts[inlier_mask]
+    r_in = r_pts[inlier_mask]
+    c_in = c_pts[inlier_mask]
+
+    a, b, c = [float(v) for v in coeffs]
+    e_pred = a * x_in + b * y_in + c
+    ss_res = float(np.sum((e_in - e_pred) ** 2))
     ss_tot = float(np.sum((e_in - np.mean(e_in)) ** 2))
-    r2 = 1.0 - float(np.sum(residuals ** 2)) / ss_tot if ss_tot > 0 else 1.0
-    rms_ev = float(np.sqrt(np.mean(residuals ** 2)))
-    e_ref = a_peak * xc + b_peak * yc + c_peak
+    r_squared = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-12 else 1.0
+    rms_ev = float(np.sqrt(np.mean((e_in - e_pred) ** 2)))
 
-    inlier_bins = np.zeros((hb, wb), dtype=bool)
-    for keep_flag, (r, c) in zip(inliers, rc2):
-        if keep_flag:
-            inlier_bins[r, c] = True
-    pmask = np.zeros((h, w), dtype=bool)
-    up = np.repeat(np.repeat(inlier_bins, bin_size, axis=0), bin_size, axis=1)
-    pmask[: up.shape[0], : up.shape[1]] = up
-    pmask &= valid_mask
+    # Anchor delta_E = 0 at the geometric detector center (W/2, H/2)
+    e_ref = float(a * xc + b * yc + c)
 
-    k_bg = int(np.argmin(np.abs(energies - e_ref)))
-    return {
-        "a_peak": a_peak, "b_peak": b_peak, "c_peak": c_peak,
-        "a_corr": a_corr, "b_corr": b_corr,
-        "xc": xc, "yc": yc, "e_ref": float(e_ref),
-        "r2": float(r2), "rms_ev": rms_ev,
-        "used_x": x_in, "used_y": y_in, "used_e": e_in, "residuals": residuals,
-        "pmask": pmask, "window": (win_lo, win_hi),
-        "bg_frame": np.where(valid_mask, stack[k_bg], np.nan),
-        "bg_energy": float(energies[k_bg]), "n_selected": n_selected, "auto_thresh": auto_thresh,
-    }
+    final_bin_mask = np.zeros_like(bin_ok, dtype=bool)
+    final_bin_mask[r_in, c_in] = True
+
+    return DispersionPlane(
+        a=a,
+        b=b,
+        c=c,
+        e_ref=e_ref,
+        xc=xc,
+        yc=yc,
+        r_squared=r_squared,
+        rms_ev=rms_ev,
+        e_peak_global=e_peak_global,
+        search_window=used_win,
+        pre_window=pre_win,
+        bin_x=x_in,
+        bin_y=y_in,
+        bin_e=e_in,
+        selected_bin_mask=final_bin_mask,
+    )
 
 
 def align_stack_linear_trimmed(
-    energies: np.ndarray, stack: np.ndarray, plane: dict, valid_mask: np.ndarray
+    energies: np.ndarray,
+    stack: np.ndarray,
+    plane: DispersionPlane,
+    valid_mask: np.ndarray,
+    edge_mode: Literal["crop", "clamp", "nan"] = "crop",
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Linear spectral interpolation with trimmed valid overlap energy range:
-      - delta_E(x, y) = E_ref - E_peak(x, y) = a_corr*(x - xc) + b_corr*(y - yc)
-      - Aligned pixel intensity at target energy E_t is sampled at E_nom = E_t - delta_E(x, y)
-        = E_t + (E_peak(x, y) - E_ref), bringing every pixel's peak directly to E_ref.
+    Vectorized linear interpolation along the energy axis.
+    At target energy e_t, samples raw stack at e_need = e_t - delta_E(x, y).
     """
     n_e, h, w = stack.shape
     yy, xx = np.mgrid[0:h, 0:w]
-    delta_e = plane["a_corr"] * (xx - plane["xc"]) + plane["b_corr"] * (yy - plane["yc"])
+    delta_e = plane.energy_offset(xx, yy)
 
-    e_min_trim = float(energies[0] + np.nanmax(delta_e[valid_mask]))
-    e_max_trim = float(energies[-1] + np.nanmin(delta_e[valid_mask]))
-    keep_e = (energies >= e_min_trim - 1e-9) & (energies <= e_max_trim + 1e-9)
-    energies_out = energies[keep_e]
-    if len(energies_out) < 7:
-        raise RuntimeError(
-            f"Trimmed range [{e_min_trim:.2f}, {e_max_trim:.2f}] eV left < 7 frames "
-            f"(a_corr={plane['a_corr']:.6f}, b_corr={plane['b_corr']:.6f})."
-        )
+    active_delta = delta_e[valid_mask] if np.any(valid_mask) else delta_e
+    if edge_mode == "crop":
+        e_low = float(energies[0] + np.max(active_delta))
+        e_high = float(energies[-1] + np.min(active_delta))
+        target_energies = energies[(energies >= e_low - 1e-9) & (energies <= e_high + 1e-9)]
+        if len(target_energies) < 2:
+            raise ValueError(
+                f"Cropped range [{e_low:.2f}, {e_high:.2f}] eV leaves < 2 frames "
+                f"(delta_E span: [{np.min(active_delta):.2f}, {np.max(active_delta):.2f}] eV)."
+            )
+    else:
+        target_energies = energies.copy()
 
-    aligned = np.empty((len(energies_out), h, w), dtype=np.float32)
-    for k, e_t in enumerate(energies_out):
+    aligned = np.empty((len(target_energies), h, w), dtype=np.float32)
+    for k, e_t in enumerate(target_energies):
         e_need = e_t - delta_e
-        i_hi = np.clip(np.searchsorted(energies, e_need, side="right"), 1, n_e - 1)
-        i_lo = i_hi - 1
-        wt = np.clip((e_need - energies[i_lo]) / (energies[i_hi] - energies[i_lo]), 0.0, 1.0)
-        aligned[k] = stack[i_lo, yy, xx] + wt * (stack[i_hi, yy, xx] - stack[i_lo, yy, xx])
+        out_low = e_need < (energies[0] - 1e-9)
+        out_high = e_need > (energies[-1] + 1e-9)
+
+        idx_hi = np.clip(np.searchsorted(energies, e_need, side="right"), 1, n_e - 1)
+        idx_lo = idx_hi - 1
+
+        e_lo = energies[idx_lo]
+        e_hi = energies[idx_hi]
+        wt = np.clip((e_need - e_lo) / np.maximum(e_hi - e_lo, 1e-12), 0.0, 1.0)
+
+        v_lo = stack[idx_lo, yy, xx]
+        v_hi = stack[idx_hi, yy, xx]
+        slc = v_lo + wt * (v_hi - v_lo)
+
+        if edge_mode == "nan":
+            slc[out_low | out_high] = np.nan
+        elif edge_mode == "clamp":
+            slc[out_low] = stack[0][out_low]
+            slc[out_high] = stack[-1][out_high]
+
+        aligned[k] = slc.astype(np.float32)
 
     aligned[:, ~valid_mask] = 0.0
-    return energies_out, aligned
+    return target_energies, aligned
 
 
-def verify_alignment_peaks(
-    energies_raw: np.ndarray,
-    energies_corr: np.ndarray,
-    s_raw: np.ndarray,
-    s_corr: np.ndarray,
-    plane: dict,
-    valid_mask: np.ndarray,
-    is_ni: bool,
-) -> dict:
-    """Measures High-E vs. Low-E particle peak energies before and after alignment as a sanity check."""
-    _, h, w = s_raw.shape
-    yy, xx = np.mgrid[0:h, 0:w]
-    peak_rel = plane["a_peak"] * (xx - plane["xc"]) + plane["b_peak"] * (yy - plane["yc"])
-    pmask = plane["pmask"] if np.any(plane["pmask"]) else valid_mask
-    hi_m = pmask & (peak_rel >= np.percentile(peak_rel[pmask], 80))
-    lo_m = pmask & (peak_rel <= np.percentile(peak_rel[pmask], 20))
-
-    w0, w1 = plane["window"]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        hi_raw_spec, lo_raw_spec = np.nanmean(s_raw[:, hi_m], axis=1), np.nanmean(s_raw[:, lo_m], axis=1)
-        hi_cor_spec, lo_cor_spec = np.nanmean(s_corr[:, hi_m], axis=1), np.nanmean(s_corr[:, lo_m], axis=1)
-
-    e_hi_raw = _snap_peak_energy(energies_raw, hi_raw_spec, w0, w1, is_ni=is_ni, subslice_refine=True)
-    e_lo_raw = _snap_peak_energy(energies_raw, lo_raw_spec, w0, w1, is_ni=is_ni, subslice_refine=True)
-    e_hi_cor = _snap_peak_energy(energies_corr, hi_cor_spec, w0, w1, is_ni=is_ni, subslice_refine=True)
-    e_lo_cor = _snap_peak_energy(energies_corr, lo_cor_spec, w0, w1, is_ni=is_ni, subslice_refine=True)
-
-    return {
-        "hi_m": hi_m, "lo_m": lo_m,
-        "hi_raw_spec": hi_raw_spec, "lo_raw_spec": lo_raw_spec,
-        "hi_cor_spec": hi_cor_spec, "lo_cor_spec": lo_cor_spec,
-        "e_hi_raw": e_hi_raw, "e_lo_raw": e_lo_raw,
-        "e_hi_cor": e_hi_cor, "e_lo_cor": e_lo_cor,
-    }
+def _upsample_bin_mask(bin_mask: np.ndarray, bin_size: int, h: int, w: int) -> np.ndarray:
+    up = np.repeat(np.repeat(bin_mask, bin_size, axis=0), bin_size, axis=1)
+    out = np.zeros((h, w), dtype=bool)
+    out[:up.shape[0], :up.shape[1]] = up
+    return out
 
 
 def plot_qc(
-    sid: str, element: str, energies_raw: np.ndarray, energies_corr: np.ndarray,
-    plane: dict, valid_mask: np.ndarray, check: dict,
-    save_path: Optional[str] = None, show: bool = False,
-) -> None:
-    h, w = valid_mask.shape
+    sample_id: str,
+    element: str,
+    energies_raw: np.ndarray,
+    stack_raw: np.ndarray,
+    energies_corr: np.ndarray,
+    stack_corr: np.ndarray,
+    plane: DispersionPlane,
+    valid_mask: np.ndarray,
+    bin_size: int = 16,
+    save_path: Optional[str] = None,
+    show_plot: bool = True,
+) -> Tuple[float, float, float, float]:
+    """
+    4-panel QC figure:
+      1. Peak-energy frame + selected cyan bins
+      2. Relative Peak Energy (E_peak - E_ref): red = higher peak, blue = lower peak
+      3. High-E vs Low-E end spectra before alignment
+      4. High-E vs Low-E end spectra after alignment
+    Returns (e_hi_before, e_lo_before, e_hi_after, e_lo_after).
+    """
+    _, h, w = stack_raw.shape
     yy, xx = np.mgrid[0:h, 0:w]
-    # Plot measured peak energy relative to center: E_peak(x, y) - E_ref
-    # Positive (red) = higher measured peak energy (e.g. top-right); Negative (blue) = lower (e.g. bottom-left)
-    peak_rel_map = np.where(
-        valid_mask,
-        plane["a_peak"] * (xx - plane["xc"]) + plane["b_peak"] * (yy - plane["yc"]),
-        np.nan,
+    peak_rel = np.where(valid_mask, plane.evaluate_peak(xx, yy) - plane.e_ref, np.nan)
+
+    # Build High-E and Low-E end pixel masks from the top/bottom 20% of selected bins
+    sel_px = _upsample_bin_mask(plane.selected_bin_mask, bin_size, h, w) & valid_mask
+    proj = plane.evaluate_peak(xx, yy)
+    vals = proj[sel_px]
+    p20, p80 = np.nanpercentile(vals, [20.0, 80.0])
+    hi_mask = sel_px & (proj >= p80)
+    lo_mask = sel_px & (proj <= p20)
+
+    spec_hi_raw = np.nanmean(stack_raw[:, hi_mask], axis=1)
+    spec_lo_raw = np.nanmean(stack_raw[:, lo_mask], axis=1)
+    spec_hi_cor = np.nanmean(stack_corr[:, hi_mask], axis=1)
+    spec_lo_cor = np.nanmean(stack_corr[:, lo_mask], axis=1)
+
+    is_ni = (element == "Ni")
+    e_hi_b = _find_bin_peak_padded(energies_raw, spec_hi_raw, plane.search_window, is_ni=is_ni)
+    e_lo_b = _find_bin_peak_padded(energies_raw, spec_lo_raw, plane.search_window, is_ni=is_ni)
+    e_hi_a = _find_bin_peak_padded(energies_corr, spec_hi_cor, plane.search_window, is_ni=is_ni)
+    e_lo_a = _find_bin_peak_padded(energies_corr, spec_lo_cor, plane.search_window, is_ni=is_ni)
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 10.5))
+    fig.subplots_adjust(hspace=0.32, wspace=0.28)
+
+    # Panel 1: Single frame at detected peak energy + selected bins
+    k_frame = int(np.argmin(np.abs(energies_raw - plane.e_peak_global)))
+    frame_img = np.where(valid_mask, stack_raw[k_frame], np.nan)
+    vmin, vmax = np.nanpercentile(frame_img[valid_mask], [2, 99])
+    im0 = axes[0, 0].imshow(frame_img, cmap="inferno", vmin=vmin, vmax=vmax)
+    axes[0, 0].scatter(plane.bin_x, plane.bin_y, s=10, c="cyan", edgecolors="none", alpha=0.85)
+    axes[0, 0].set_title(
+        f"{sample_id} | {element} Frame at {energies_raw[k_frame]:.2f} eV\n"
+        f"Selected bins: {len(plane.bin_e)}"
     )
-    window = plane["window"]
+    axes[0, 0].set_xlabel("X (px)")
+    axes[0, 0].set_ylabel("Y (px)")
+    div0 = make_axes_locatable(axes[0, 0])
+    plt.colorbar(im0, cax=div0.append_axes("right", size="4%", pad=0.08), label="Intensity (a.u.)")
 
-    fig, axes = plt.subplots(2, 2, figsize=(14.5, 11.0))
-
-    # Top-left: Single L3/M3 measurement frame at E_ref behind selected calibration centers
-    bg = plane["bg_frame"]
-    vmin, vmax = np.nanpercentile(bg, [2, 99])
-    im0 = axes[0, 0].imshow(bg, cmap="inferno", vmin=vmin, vmax=vmax)
-    lbl = f"Auto Ni particles ({len(plane['used_x'])})" if element == "Ni" else f"Valid FOV bins ({len(plane['used_x'])})"
-    axes[0, 0].scatter(plane["used_x"], plane["used_y"], c="cyan", edgecolors="k", lw=0.25, s=14, label=lbl)
-    axes[0, 0].set(xlabel="X (px)", ylabel="Y (px)")
-    axes[0,0].set_title(f"{element} Frame at {plane['bg_energy']:.2f} eV & Pixel Centers", fontsize=10, pad=13)
-    axes[0, 0].legend(loc="lower right", fontsize=8)
-    cax0 = make_axes_locatable(axes[0, 0]).append_axes("right", size="3%", pad=0.15)
-    fig.colorbar(im0, cax=cax0).set_label("Intensity (a.u.)")
-
-    # Top-right: Relative peak energy plane (E_peak - E_ref) with 0-1 relative X/Y axes (same image orientation)
-    vlim = max(float(np.nanmax(np.abs(peak_rel_map))), 1e-3)
-    im1 = axes[0, 1].imshow(peak_rel_map, cmap="coolwarm", vmin=-vlim, vmax=vlim, extent=[0.0, 1.0, 1.0, 0.0])
-    axes[0, 1].scatter((plane["used_x"] + 0.5) / w, (plane["used_y"] + 0.5) / h, c="black", s=6, alpha=0.35)
-    axes[0, 1].set(xlabel="Relative X", ylabel="Relative Y")
+    # Panel 2: Relative Peak Energy Map (E_peak - E_ref), 0..1 relative axes
+    vmax_abs = max(float(np.nanpercentile(np.abs(peak_rel[valid_mask]), 99)), 0.05)
+    im1 = axes[0, 1].imshow(
+        peak_rel, cmap="coolwarm", vmin=-vmax_abs, vmax=+vmax_abs, extent=[0.0, 1.0, 1.0, 0.0]
+    )
     axes[0, 1].set_title(
-        f"Measured Peak Energy Plane ({element}) | $R^2$={plane['r2']:.4f} | RMS={plane['rms_ev']:.4f} eV\n"
-        f"a={plane['a_corr']:+.6f}, b={plane['b_corr']:+.6f} eV/px",
-        fontsize=10.2,
+        f"Measured Peak Energy (E_peak - E_ref) | R2={plane.r_squared:.3f}, RMS={plane.rms_ev:.3f} eV\n"
+        f"Fiji shift: a={plane.a_corr:+.6f}, b={plane.b_corr:+.6f} eV/px"
     )
-    cax1 = make_axes_locatable(axes[0, 1]).append_axes("right", size="5%", pad=0.10)
-    fig.colorbar(im1, cax=cax1).set_label(f"$E_{{peak}} - E_{{ref}}$ (eV, 0 at center {plane['e_ref']:.2f} eV)")
+    axes[0, 1].set_xlabel("Relative X")
+    axes[0, 1].set_ylabel("Relative Y")
+    div1 = make_axes_locatable(axes[0, 1])
+    plt.colorbar(im1, cax=div1.append_axes("right", size="4%", pad=0.08), label="E_peak - E_ref (eV)")
 
-    # Bottom row: Before vs After alignment spectra
-    for ax, e_ax, hi_sp, lo_sp, e_hi, e_lo, title, aligned in [
-        (axes[1, 0], energies_raw, check["hi_raw_spec"], check["lo_raw_spec"], check["e_hi_raw"], check["e_lo_raw"],
-         "Before Alignment", False),
-        (axes[1, 1], energies_corr, check["hi_cor_spec"], check["lo_cor_spec"], check["e_hi_cor"], check["e_lo_cor"],
-         f"After Alignment (Trimmed {energies_corr[0]:.2f}-{energies_corr[-1]:.2f} eV)", True),
-    ]:
-        ax.plot(e_ax, hi_sp, lw=1.6, label=f"High-E end (peak {e_hi:.2f} eV)")
-        ax.plot(e_ax, lo_sp, lw=1.6, label=f"Low-E end (peak {e_lo:.2f} eV)")
-        if not aligned:
-            ax.axvspan(window[0], window[1], color="orange", alpha=0.18, label=f"Initial search ({window[0]:.1f}-{window[1]:.1f} eV)")
-        else:
-            ax.axvline(plane["e_ref"], color="red", ls="--", lw=1.2, label=f"Center $E_{{ref}}$ ({plane['e_ref']:.2f} eV)")
-        ax.set(title=title, xlabel="Energy (eV)", ylabel="Intensity (a.u.)")
-        ax.grid(True, ls=":", alpha=0.45)
-        ax.legend(fontsize=8)
+    # Zoom spectral panels around the detected peak
+    zoom_lo = max(float(energies_raw[0]), plane.e_peak_global - (6.0 if is_ni else 10.0))
+    zoom_hi = min(float(energies_raw[-1]), plane.e_peak_global + (8.0 if is_ni else 12.0))
 
-    fig.suptitle(f"Sample {sid} ({element}) - XAS Linear Plane Energy Alignment", fontsize=13, fontweight="bold", y=0.98)
-    fig.subplots_adjust(left=0.07, right=0.95, bottom=0.07, top=0.90, wspace=0.30, hspace=0.32)
+    # Panel 3: Before alignment
+    axes[1, 0].plot(energies_raw, spec_hi_raw, label=f"High-E end (pk={e_hi_b:.2f} eV)", color="tab:red")
+    axes[1, 0].plot(energies_raw, spec_lo_raw, label=f"Low-E end (pk={e_lo_b:.2f} eV)", color="tab:blue")
+    axes[1, 0].axvline(plane.e_ref, color="black", linestyle="--", lw=1.0, label=f"Center E_ref={plane.e_ref:.2f} eV")
+    axes[1, 0].set_xlim(zoom_lo, zoom_hi)
+    axes[1, 0].set_title("Before Alignment")
+    axes[1, 0].set_xlabel("Nominal Energy (eV)")
+    axes[1, 0].set_ylabel("Intensity (a.u.)")
+    axes[1, 0].legend(fontsize=8.5)
+    axes[1, 0].grid(alpha=0.25)
+
+    # Panel 4: After alignment
+    axes[1, 1].plot(energies_corr, spec_hi_cor, label=f"High-E end (pk={e_hi_a:.2f} eV)", color="tab:red")
+    axes[1, 1].plot(energies_corr, spec_lo_cor, label=f"Low-E end (pk={e_lo_a:.2f} eV)", color="tab:blue")
+    axes[1, 1].axvline(plane.e_ref, color="black", linestyle="--", lw=1.0, label=f"Center E_ref={plane.e_ref:.2f} eV")
+    axes[1, 1].set_xlim(zoom_lo, zoom_hi)
+    axes[1, 1].set_title("After Alignment")
+    axes[1, 1].set_xlabel("Aligned Energy (eV)")
+    axes[1, 1].set_ylabel("Intensity (a.u.)")
+    axes[1, 1].legend(fontsize=8.5)
+    axes[1, 1].grid(alpha=0.25)
+
     if save_path:
-        fig.savefig(os.path.abspath(os.path.join(save_path, os.pardir)), dpi=200, bbox_inches="tight")
-    plt.show() if show else plt.close(fig)
+        fig.savefig(save_path, dpi=200, bbox_inches="tight")
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
+
+    return e_hi_b, e_lo_b, e_hi_a, e_lo_a
 
 
 def run_energy_alignment(
     datapath: str,
-    selection: Optional[Union[str, int, Sequence[Union[str, int]]]] = "all",
+    selection: Optional[Union[str, Sequence[str]]] = "1808",
     input_subfolder: str = "background-corrected",
     output_subfolder: str = "energy-corrected",
     bin_size: int = 16,
-    subslice_refine: bool = True,
-    save_plots: bool = True,
+    edge_mode: Literal["crop", "clamp", "nan"] = "crop",
+    save_qc: bool = True,
     show_plots: Optional[bool] = None,
 ) -> None:
-    folders = select_folders(datapath, selection)
+    """Runs shift-invariant Fiji-style 2D dispersion alignment on selected folders."""
+    folders = select_measurement_folders(datapath, selection=selection)
     if show_plots is None:
-        show_plots = len(folders) <= 3
-    print(f"Selected {len(folders)} measurement(s): {[sample_id_from_name(f) for f in folders]}")
+        show_plots = (len(folders) == 1)
 
-    for folder in folders:
-        path = os.path.join(datapath, folder)
-        sid = sample_id_from_name(folder)
-        print(f"\nProcessing {sid} ({folder})...")
+    for folder_name in folders:
+        folder_path = os.path.join(datapath, folder_name)
+        sample_id = extract_sample_id(folder_name)
         try:
-            energies, stack = load_stack(path, input_subfolder)
-            vmask = valid_pixel_mask(stack, dead_left_cols=10)
-            is_ni = float(np.mean(energies)) > 600.0
-            element = "Ni" if is_ni else "Ru"
+            energies, stack = load_stack(folder_path, input_subfolder=input_subfolder)
+            element = "Ni" if float(np.mean(energies)) > 600.0 else "Ru"
+            valid_mask = compute_valid_mask(stack, dead_left_cols=10)
 
-            plane = fit_dispersion_plane(
-                energies, stack, vmask, is_ni=is_ni, bin_size=bin_size, subslice_refine=subslice_refine
+            plane = fit_dispersion_plane_fiji_style(
+                energies=energies,
+                stack=stack,
+                valid_mask=valid_mask,
+                bin_size=bin_size,
             )
-            energies_out, aligned = align_stack_linear_trimmed(energies, stack, plane, vmask)
-            check = verify_alignment_peaks(energies, energies_out, stack, aligned, plane, vmask, is_ni=is_ni)
+
+            e_corr, s_corr = align_stack_linear_trimmed(
+                energies=energies,
+                stack=stack,
+                plane=plane,
+                valid_mask=valid_mask,
+                edge_mode=edge_mode,
+            )
+
+            out_dir = os.path.join(folder_path, output_subfolder)
+            os.makedirs(out_dir, exist_ok=True)
+            np.savetxt(
+                os.path.join(out_dir, "energies_aligned.txt"),
+                e_corr,
+                header="Energy_eV",
+                fmt="%.6f",
+            )
+            for idx, (e_val, frame) in enumerate(zip(e_corr, s_corr)):
+                out_name = f"{sample_id}_ecorr_{idx:03d}_{e_val:.1f}.tiff"
+                tiff.imwrite(os.path.join(out_dir, out_name), frame.astype(np.float32))
+
+            qc_path = os.path.join(out_dir, f"{sample_id}_dispersion_qc.png") if save_qc else None
+            e_hi_b, e_lo_b, e_hi_a, e_lo_a = plot_qc(
+                sample_id=sample_id,
+                element=element,
+                energies_raw=energies,
+                stack_raw=stack,
+                energies_corr=e_corr,
+                stack_corr=s_corr,
+                plane=plane,
+                valid_mask=valid_mask,
+                bin_size=bin_size,
+                save_path=qc_path,
+                show_plot=show_plots,
+            )
+
+            print(
+                f"[{sample_id}] {element} | Auto-peak={plane.e_peak_global:.2f} eV "
+                f"(win={plane.search_window[0]:.2f}-{plane.search_window[1]:.2f} eV, "
+                f"pre={plane.pre_window[0]:.2f}-{plane.pre_window[1]:.2f} eV) | "
+                f"bins={len(plane.bin_e)}"
+            )
+            print(
+                f"[{sample_id}] Fiji shift: a={plane.a_corr:+.6f}, b={plane.b_corr:+.6f} eV/px | "
+                f"Center E_ref={plane.e_ref:.2f} eV | R2={plane.r_squared:.4f} | RMS={plane.rms_ev:.4f} eV | "
+                f"Frames: {len(energies)} -> {len(e_corr)} ({e_corr[0]:.2f}-{e_corr[-1]:.2f} eV)"
+            )
+            print(
+                f"[{sample_id}] Peak check: Before {e_hi_b:.2f} vs {e_lo_b:.2f} eV "
+                f"(gap={e_hi_b - e_lo_b:+.2f} eV) -> After {e_hi_a:.2f} vs {e_lo_a:.2f} eV "
+                f"(gap={e_hi_a - e_lo_a:+.2f} eV)"
+            )
         except Exception as exc:
-            print(f"[{sid}] Skipped: {exc}")
-            continue
-
-        # raw_diff = check["e_hi_raw"] - check["e_lo_raw"]
-        # cor_diff = check["e_hi_cor"] - check["e_lo_cor"]
-        # print(
-        #     f"[{sid}] {element} | bins={len(plane['used_x'])}/{plane['n_selected']} | "
-        #     f"Fiji-convention shift: a={plane['a_corr']:+.6f}, b={plane['b_corr']:+.6f} eV/px "
-        #     f"(E_peak slopes: {plane['a_peak']:+.6f}, {plane['b_peak']:+.6f})\n"
-        #     f"       R^2={plane['r2']:.4f} | RMS={plane['rms_ev']:.4f} eV | "
-        #     f"Center E_ref={plane['e_ref']:.2f} eV | "
-        #     f"Trimmed={energies_out[0]:.3f}-{energies_out[-1]:.3f} eV ({len(energies_out)}/{len(energies)} frames)\n"
-        #     f"       Peak check: High-E {check['e_hi_raw']:.2f}->{check['e_hi_cor']:.2f} eV | "
-        #     f"Low-E {check['e_lo_raw']:.2f}->{check['e_lo_cor']:.2f} eV | "
-        #     f"Gap: {raw_diff:+.3f} -> {cor_diff:+.3f} eV"
-        # )
-
-        out_dir = os.path.join(path, output_subfolder)
-        os.makedirs(out_dir, exist_ok=True)
-        for old_f in os.listdir(out_dir):
-            if old_f.startswith(f"{sid}_") and old_f.lower().endswith((".tif", ".tiff")):
-                os.remove(os.path.join(out_dir, old_f))
-
-        step = float(np.min(np.diff(energies_out))) if len(energies_out) > 1 else 0.1
-        dec = 3 if step < 0.01 else (2 if step < 0.1 else 1)
-        for ev, frame in zip(energies_out, aligned):
-            tiff.imwrite(os.path.join(out_dir, f"{sid}_{ev:.{dec}f}.tiff"), frame)
-        np.savetxt(os.path.join(os.path.abspath(os.path.join(out_dir, os.pardir)), "energies_aligned_from_shift.txt"), energies_out, fmt="%.4f", header="Energy_eV")
-
-        if save_plots or show_plots:
-            plot_qc(
-                sid, element, energies, energies_out, plane, vmask, check,
-                save_path=os.path.join(out_dir, f"{sid}_dispersion_qc.png") if save_plots else None,
-                show=show_plots,
-            )
+            print(f"[{sample_id}] ERROR ({folder_name}): {exc}")
 
 
 if __name__ == "__main__":
     run_energy_alignment(
         datapath=r"E:\20260918_Ni_Ru_AbsorptionSpectrum v5-real",
-        selection="all",            # Verify on "1756" (and a Ru scan), then switch to "all"
+        selection="1808",           # Change to "all" once 1808 is verified
+        input_subfolder="background-corrected",
+        output_subfolder="energy-corrected",
         bin_size=16,
-        subslice_refine=True,
+        edge_mode="crop",
     )

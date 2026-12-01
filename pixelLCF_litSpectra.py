@@ -71,12 +71,14 @@ elif element=='Ru':
 # --- STEP 1: LOAD RAW EXPERIMENTAL DATA ---
 
 datapath = r"E:\20260918_Ni_Ru_AbsorptionSpectrum v5-real"
-datafolders = [
-    name for name in os.listdir(datapath)
-    if os.path.isdir(os.path.join(datapath, name))
-]
-#print(f"Found {len(datafolders)} data folders in {datapath}")
+# datafolders = [
+#     name for name in os.listdir(datapath)
+#     if os.path.isdir(os.path.join(datapath, name))
+# ]
 
+#print(f"Found {len(datafolders)} data folders in {datapath}")
+#Load single folder
+datafolders=os.path.join(datapath, f"20260919_1808_AbsortionSpectrum").split("\\")
 # datafolders = [target_folder]
 for i in range(len(datafolders)):
     sample_id = datafolders[i][9:13]
@@ -84,7 +86,7 @@ for i in range(len(datafolders)):
     try:
         path = os.path.join(datapath, datafolders[i])
         print(path)
-        tiffpath = os.path.join(path, "background-corrected")
+        tiffpath = os.path.join(path, "energy-corrected")
         datafiles = sorted(os.listdir(tiffpath))
     except FileNotFoundError:
         print("no background correction yet, continuing")
@@ -98,7 +100,7 @@ for i in range(len(datafolders)):
     skip_sample=False
     for fname in datafiles:
         if not fname.startswith(".") and (fname.endswith(".tif") or fname.endswith(".tiff")): 
-            energy_val = float(fname[-10:-5])
+            energy_val = float(fname[-10:-5])#-10:-5 for energy-corrected spectra with python
         else:
             continue
         if element=='Ru':
@@ -220,7 +222,8 @@ for i in range(len(datafolders)):
         ax[1,1].title.set_text(f"NiO / sum coeff")
         im6=ax[1,2].imshow(ratio_nioh2)
         ax[1,2].title.set_text(f"Ni(OH)2 / sum coeff")
-        fig.suptitle(f"{sample_id}")
+        #fig.suptitle(f"{sample_id}")
+        fig.suptitle(f"1808")
         #im3 needs to be replaced afterwards
         fig.colorbar(im1,ax=ax[0,0],fraction=0.046,pad=0.04)
         fig.colorbar(im2,ax=ax[0,1],fraction=0.046,pad=0.04)
@@ -275,4 +278,5 @@ for i in range(len(datafolders)):
 
         plt.tight_layout()
 
-    plt.savefig(f"C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\LCF_maps_litspectra\\{sample_id}_coefficient_maps_L3_peak_corrected.png",dpi=300)
+    plt.savefig(f"C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\LCF_results_M3_energy-shift_correction\\1808_coefficient_maps_Ru_M3_peak_e-shift_corrected.png",dpi=300)
+    #{sample_id}

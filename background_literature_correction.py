@@ -10,7 +10,7 @@ referencePath = r"C:\Users\Samuel_Uni\psi-sim-dmr-nanocatalysts\joannaRefs\Refer
 df = pd.read_csv(referencePath, sep=';', header=0)
 
 # Element to plot either 'Ru' or 'Ni'
-element='Ni'
+element='Ru'
 ni_spectra = {
     "Ni": (0, 1),
     "NiO": (2, 3),
@@ -166,11 +166,12 @@ if element=='Ru':
 output_dir=r"C:\Users\Samuel_Uni\psi-sim-dmr-nanocatalysts\corrected_lit_spectra"
 export_path=os.path.join(output_dir, f'{element}.csv')
 df_spectra_out.to_csv(export_path, sep=';', index=False)
+#match the background color fits to the actual plots
 for name in corrected_spectra:
     plt.plot(grid,corrected_spectra[name],label=f'{name}')
-    plt.plot(grid,bg[name],'--' , label=f'{name} (bg)')
+    #plt.plot(grid,bg[name],'--' , label=f'{name} (bg)')
 plt.legend()
-plt.savefig(os.path.join(os.path.dirname(export_path),f'{element}.png'))
+plt.savefig(os.path.join(os.path.dirname(export_path),f'{element}_without_bg.png'))
 
 
 
