@@ -81,10 +81,10 @@ ru_energies, ru_refs, ru_names = load_element_references("Ru.csv")
 
 # Separation energies: divide spectra into L3 (LHS) and L2 (RHS) halves
 sepE_ni = 864 + 14  # systematic experimental shift of ~14 eV
-sepE_ru = 479 + 14
+sepE_ru = 479 + 4
 
 sepE_ref_ni = sepE_ni - 14  # 864 eV for literature references
-sepE_ref_ru = sepE_ru - 14  # 479 eV for literature references
+sepE_ref_ru = sepE_ru - 4  # 479 eV for literature references
 
 
 def calculate_wlrs(ref_energies_list, refs_list, sep_energy):
@@ -242,13 +242,20 @@ for i in range(len(datafolders)):   # all folders, e.g. "20260918_1750_Absortion
     edge3_map = np.nansum(data_corr[energies < sepE, :, :], axis=0)  # Riemann Sum
     edge2_map = np.nansum(data_corr[energies > sepE, :, :], axis=0)  # Riemann Sum
 
+    # Gemini's valid mask
     valid = (
         sample_mask
-        & (edge2_map > 0.10 * np.nanmax(edge2_map))
+        & (edge2_map > 0)   # prior, we had: "& (edge2_map > 0.10 * np.nanmax(edge2_map))"
     )
+
+    # valid mask that's more like Samuel's
+    #valid = (edge2_map > 0.10 * np.nanmax(edge2_map))
+    
+
     wlr_map = np.full(edge3_map.shape, np.nan, dtype=float)
-    #wlr_map[valid] = edge3_map[valid] / edge2_map[valid]
-    wlr_map = edge3_map / edge2_map
+    wlr_map[valid] = edge3_map[valid] / edge2_map[valid]
+    #wlr_map = edge3_map / edge2_map
+    #wlr_map = np.log(np.clip(wlr_map, 0, None))
 
     # 3-map comparison subplot: WLR (L3/L2), L3 integral, L2 integral
     fig = plt.figure(figsize=(21, 7))
