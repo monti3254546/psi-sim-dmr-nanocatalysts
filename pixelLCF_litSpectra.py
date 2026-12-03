@@ -71,23 +71,23 @@ elif element=='Ru':
 # --- STEP 1: LOAD RAW EXPERIMENTAL DATA ---
 
 datapath = r"E:\20260918_Ni_Ru_AbsorptionSpectrum v5-real"
-# datafolders = [
-#     name for name in os.listdir(datapath)
-#     if os.path.isdir(os.path.join(datapath, name))
-# ]
+datafolders = [
+    name for name in os.listdir(datapath)
+    if os.path.isdir(os.path.join(datapath, name))
+]
 
 #print(f"Found {len(datafolders)} data folders in {datapath}")
 #Load single folder
-datafolders=os.path.join(datapath, f"20260919_1808_AbsortionSpectrum").split("\\")
-# datafolders = [target_folder]
+#datafolders=f"20260918_1766_AbsortionSpectrum"
+#os.path.join(datapath, f"20260919_1766_AbsortionSpectrum").split("\\")
 for i in range(len(datafolders)):
     sample_id = datafolders[i][9:13]
     print(sample_id)
     try:
         path = os.path.join(datapath, datafolders[i])
-        print(path)
-        tiffpath = os.path.join(path, "energy-corrected")
+        tiffpath = os.path.join(path, f"energy-corrected")
         datafiles = sorted(os.listdir(tiffpath))
+        
     except FileNotFoundError:
         print("no background correction yet, continuing")
         continue
@@ -217,13 +217,13 @@ for i in range(len(datafolders)):
         im3=ax[0,2].imshow(coeffs[k_2,:,:])
         ax[0,2].title.set_text(f"Ni(OH)2")
         im4=ax[1,0].imshow(ratio_ni)
-        ax[1,0].title.set_text(f"Ni / sum coeff")
+        ax[1,0].title.set_text(f"Relative Ni")
         im5=ax[1,1].imshow(ratio_nio)
-        ax[1,1].title.set_text(f"NiO / sum coeff")
+        ax[1,1].title.set_text(f"Relative NiO")
         im6=ax[1,2].imshow(ratio_nioh2)
-        ax[1,2].title.set_text(f"Ni(OH)2 / sum coeff")
+        ax[1,2].title.set_text(f"Relative Ni(OH)2")
         #fig.suptitle(f"{sample_id}")
-        fig.suptitle(f"1808")
+        fig.suptitle(f"Measurement 1766 - Ni Maps\n 260°C, 0.053 mbar H2 ")
         #im3 needs to be replaced afterwards
         fig.colorbar(im1,ax=ax[0,0],fraction=0.046,pad=0.04)
         fig.colorbar(im2,ax=ax[0,1],fraction=0.046,pad=0.04)
@@ -264,12 +264,13 @@ for i in range(len(datafolders)):
         ax[0, 1].set_title("RuO")
 
         im3 = ax[1, 0].imshow(ratio_ru)
-        ax[1, 0].set_title("Ru / sum coeff")
+        ax[1, 0].set_title("Relative Ru")
 
         im4 = ax[1, 1].imshow(ratio_ruo)
-        ax[1, 1].set_title("RuO / sum coeff")
+        ax[1, 1].set_title("Relative RuO")
 
-        fig.suptitle(f"{sample_id}")
+        #fig.suptitle(f"{sample_id}")
+
 
         fig.colorbar(im1, ax=ax[0, 0], fraction=0.046, pad=0.04)
         fig.colorbar(im2, ax=ax[0, 1], fraction=0.046, pad=0.04)
@@ -278,5 +279,5 @@ for i in range(len(datafolders)):
 
         plt.tight_layout()
 
-    plt.savefig(f"C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\LCF_results_M3_energy-shift_correction\\1808_coefficient_maps_Ru_M3_peak_e-shift_corrected.png",dpi=300)
+    plt.savefig(f"C:\\Users\\Samuel_Uni\\psi-sim-dmr-nanocatalysts\\Presentation_images\\1766_coefficient_maps_Ru_M3_corrected.png",dpi=300)
     #{sample_id}
