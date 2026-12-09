@@ -13,12 +13,19 @@ import scipy.signal as signal
 import tifffile as tiff
 import matplotlib.pyplot as plt
 
+user = "Tim"        # Tim or Moritz
+
 # Compatibility for NumPy 1.x and 2.x
 trapezoid = getattr(np, "trapezoid", getattr(np, "trapz", None))
 
 # --- CONFIGURATION ---
-DATAPATH = "/Users/moritz/Library/Mobile Documents/com~apple~CloudDocs/Studium/Semester 5/Schlussprojekt/20260918_Ni_Ru_AbsorptionSpectrum v5-real/"
-OUT_DIR = os.path.join(DATAPATH, "WLR_maps_new_moritz")
+if user == "Moritz":
+    DATAPATH = "/Users/moritz/Library/Mobile Documents/com~apple~CloudDocs/Studium/Semester 5/Schlussprojekt/20260918_Ni_Ru_AbsorptionSpectrum v5-real/"
+    OUT_DIR = os.path.join(DATAPATH, "WLR_maps_new_moritz")
+
+else:   # Tim
+    DATAPATH = r"C:\Users\Tim Elsener ETHZ\OneDrive\Dokumente\04_Studium\2_Vorlesungen\Projekte & Praktika\PSI-Projekt (Sem5)\Datenexport OneDrive Moritz 11.11.2026"
+    OUT_DIR = os.path.join(DATAPATH, "WLR_maps_new_tim")
 
 # Toggle which element(s) to process: "Ru", "Ni", or "all"
 PROCESS_MODE = "Ni"
